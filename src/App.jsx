@@ -188,7 +188,58 @@ function TranscriptionPane({ text, processing }) {
   );
 }
 
-function ActionItemsPane({ items }) {
+function CloudSummarizingLoader() {
+  return (
+    <div className="flex flex-col items-center justify-center h-full gap-5">
+      {/* Orbital spinner */}
+      <div className="relative w-14 h-14">
+        <div className="absolute inset-0 rounded-full border-2 border-indigo-500/20" />
+        <div
+          className="absolute inset-0 rounded-full border-2 border-transparent border-t-indigo-400"
+          style={{ animation: 'spin 1s linear infinite' }}
+        />
+        <div
+          className="absolute inset-2 rounded-full border-2 border-transparent border-t-purple-400"
+          style={{ animation: 'spin 0.7s linear infinite reverse' }}
+        />
+        <div className="absolute inset-0 flex items-center justify-center text-lg">✨</div>
+      </div>
+
+      {/* Label */}
+      <div className="text-center space-y-1">
+        <p className="text-xs font-semibold text-indigo-300 tracking-wide">Cloud AI Summarizing…</p>
+        <p className="text-[10px] text-gray-500">GPT-4o mini · structured JSON extraction</p>
+      </div>
+
+      {/* Skeleton shimmer cards */}
+      <div className="w-full px-4 space-y-2.5">
+        {[0.9, 0.7, 0.8].map((w, i) => (
+          <div
+            key={i}
+            className="h-14 rounded-lg bg-gradient-to-r from-gray-800/60 via-indigo-900/20 to-gray-800/60"
+            style={{
+              backgroundSize: '200% 100%',
+              animation: `shimmer 1.6s ease-in-out ${i * 0.2}s infinite`,
+              width: `${w * 100}%`,
+            }}
+          />
+        ))}
+      </div>
+
+      <style>{`
+        @keyframes shimmer {
+          0%   { background-position: 200% 0; }
+          100% { background-position: -200% 0; }
+        }
+        @keyframes spin {
+          to { transform: rotate(360deg); }
+        }
+      `}</style>
+    </div>
+  );
+}
+
+function ActionItemsPane({ items, isSummarizing }) {
   const colors = {
     Critical: 'border-red-500/40 bg-red-500/5 text-red-300',
     High:     'border-amber-500/40 bg-amber-500/5 text-amber-300',
@@ -200,16 +251,27 @@ function ActionItemsPane({ items }) {
   return (
     <div className="flex flex-col h-full">
       <div className="flex items-center gap-2 px-4 py-3 border-b border-gray-700/50">
-        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse inline-block" />
+        <span
+          className={`w-2 h-2 rounded-full inline-block ${
+            isSummarizing ? 'bg-indigo-400 animate-ping' : 'bg-emerald-500 animate-pulse'
+          }`}
+        />
         <h3 className="text-xs font-bold uppercase tracking-wider text-white">Action Items &amp; Minutes</h3>
-        {items.length > 0 && (
+        {isSummarizing && (
+          <span className="ml-auto text-[10px] bg-indigo-500/20 text-indigo-300 px-2 py-0.5 rounded-full font-bold animate-pulse">
+            ✨ AI
+          </span>
+        )}
+        {!isSummarizing && items.length > 0 && (
           <span className="ml-auto text-[10px] bg-indigo-500/20 text-indigo-300 px-2 py-0.5 rounded-full font-bold">
             {items.length}
           </span>
         )}
       </div>
       <div className="flex-1 overflow-y-auto p-4 space-y-3">
-        {items.length > 0 ? items.map((item, i) => (
+        {isSummarizing ? (
+          <CloudSummarizingLoader />
+        ) : items.length > 0 ? items.map((item, i) => (
           <div key={item.id} className={`p-3 rounded-lg border ${colors[item.priority]} transition-all hover:scale-[1.01]`}>
             <div className="flex items-start gap-2">
               <span className="mt-0.5">{catIcon[item.category] || '📝'}</span>
@@ -304,11 +366,65 @@ export default function App() {
   const [duration, setDuration]     = useState(0);
   const [error, setError]           = useState('');
   const [fileName, setFileName]     = useState(null);
+  const [isSummarizing, setIsSummarizing] = useState(false);
 
   const workerRef    = useRef(null);
   const recorderRef  = useRef(null);
   const chunksRef    = useRef([]);
   const timerRef     = useRef(null);
+
+  // ── Cloud LLM Summarization ──────────────────────────────────────────────────
+  const fetchCloudSummary = useCallback(async (rawText) => {
+    const apiKey = import.meta.env.VITE_LLM_API_KEY;
+    if (!apiKey || apiKey === 'your_api_key_here' || !rawText?.trim()) return;
+
+    setIsSummarizing(true);
+    try {
+      const res = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: 'gpt-4o-mini',
+          response_format: { type: 'json_object' },
+          messages: [
+            {
+              role: 'system',
+              content:
+                'You are an expert meeting analyst. Given a raw meeting transcript, return a JSON object with the following structure:\n' +
+                '{\n' +
+                '  "items": [\n' +
+                '    { "id": 0, "text": "<concise action description>", "priority": "Critical|High|Medium|Standard", "category": "Action Item|Decision|Follow-up" }\n' +
+                '  ]\n' +
+                '}\n' +
+                'Extract up to 8 items. Be concise, professional, and prioritize accurately.',
+            },
+            {
+              role: 'user',
+              content: `Meeting transcript:\n\n${rawText.trim()}`,
+            },
+          ],
+          max_tokens: 800,
+          temperature: 0.2,
+        }),
+      });
+
+      if (!res.ok) throw new Error(`API ${res.status}: ${res.statusText}`);
+
+      const json = await res.json();
+      const parsed = JSON.parse(json.choices?.[0]?.message?.content || '{}');
+      if (Array.isArray(parsed.items) && parsed.items.length > 0) {
+        setItems(parsed.items.map((it, idx) => ({ ...it, id: idx })));
+      }
+    } catch (err) {
+      console.warn('[ShadowScribe] Cloud summary failed, keeping local extraction:', err.message);
+      // Silently fall back — local extractActionItems result is already set
+    } finally {
+      setIsSummarizing(false);
+    }
+  }, []);
 
   // Network
   useEffect(() => {
@@ -335,10 +451,13 @@ export default function App() {
       } else if (type === 'transcription-result') {
         const text = d.result?.text || d.result || '';
         setTranscript(text);
+        // Seed with local extraction immediately; cloud summary will overwrite if available
         setItems(extractActionItems(text));
         setInfTime(d.inferenceTime);
         setAudLen(d.audioLength);
         setState(S.COMPLETE);
+        // Kick off cloud summarization in parallel (non-blocking)
+        fetchCloudSummary(text);
       } else if (type === 'error') {
         setError(d.error);
         setState(S.ERROR);
@@ -457,12 +576,12 @@ export default function App() {
             <TranscriptionPane text={transcript} processing={state === S.TRANSCRIBING} />
           </div>
           <div className="bg-gray-900/60 rounded-2xl border border-gray-700/40 overflow-hidden shadow-xl">
-            <ActionItemsPane items={items} />
+            <ActionItemsPane items={items} isSummarizing={isSummarizing} />
           </div>
         </section>
 
         <footer className="text-center py-3 border-t border-gray-800/50 text-[10px] text-gray-600 uppercase tracking-widest">
-          ShadowScribe v1.0 · Zero external APIs · All processing on-device · whisper-tiny.en · @huggingface/transformers v3
+          ShadowScribe v1.1 · Local Whisper WebGPU · Cloud Summary via GPT-4o mini · @huggingface/transformers v3
         </footer>
       </main>
     </div>
